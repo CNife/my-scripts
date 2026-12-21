@@ -1,6 +1,6 @@
 # 基金投资组合再平衡工具
 
-**技术栈**: Python + Typer + SciPy + Rich + Tushare
+**技术栈**: Python + Typer + SciPy + Rich + AkShare
 
 ## 文件结构
 ```
@@ -49,6 +49,6 @@ uv run pytest fund_portfolio_rebalancing/test_risk_parity.py -v
 ```
 
 ## 注意事项
-- 需要 Tushare API 密钥
+- 使用 AkShare 获取基金单位净值（仅在存在卖出操作时请求，无需 API 密钥）
 - 使用 SLSQP 优化 + 整数调整
 - 测试使用合成数据，不依赖外部 API

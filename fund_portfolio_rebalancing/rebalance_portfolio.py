@@ -2,10 +2,10 @@
 # /// script
 # requires-python = ">=3.12"
 # dependencies = [
+#     "akshare",
 #     "numpy",
 #     "rich",
 #     "scipy>=1.16.3",
-#     "tushare>=1.4.24",
 #     "typer",
 # ]
 # ///
@@ -499,25 +499,27 @@ def optimize_integer_allocation(
 
 
 def get_fund_latest_nav(fund_codes: list[str]) -> dict[str, float]:
-    """获取基金最新单位净值
-    注意：此函数仅在检测到需要卖出时才会被调用
-    """
     try:
-        import tushare as ts
+        import akshare as ak
     except ImportError:
-        raise ImportError("需要 tushare 包来获取基金净值。请安装: pip install tushare") from None
+        raise ImportError("需要 akshare 包来获取基金净值") from None
 
-    pro = ts.pro_api()
     nav_dict: dict[str, float] = {}
 
     for code in fund_codes:
+        symbol = code.strip().split(".", 1)[0]
         try:
-            df = pro.fund_nav(ts_code=code)
-            if df is None or df.empty:
+            df = ak.fund_open_fund_info_em(symbol=symbol, indicator="单位净值走势")
+            if df is None or df.empty or "单位净值" not in df.columns:
                 raise ValueError(f"未找到基金 {code} 的净值数据")
-            # 获取最新一条记录（已按日期降序排列）
-            latest_row = df.iloc[0]
-            nav_value = float(latest_row["unit_nav"])
+            valid_df = df.dropna(subset=["单位净值"])
+            if valid_df.empty:
+                raise ValueError(f"基金 {code} 的单位净值均为空")
+            if "净值日期" in valid_df.columns:
+                valid_df = valid_df.sort_values("净值日期")
+            nav_value = float(valid_df.iloc[-1]["单位净值"])
+            if nav_value <= 0 or np.isnan(nav_value):
+                raise ValueError(f"基金 {code} 的单位净值无效: {nav_value}")
             nav_dict[code] = nav_value
         except Exception as e:
             console.print(f"[red]获取基金 {code} 净值失败: {e}[/red]")
