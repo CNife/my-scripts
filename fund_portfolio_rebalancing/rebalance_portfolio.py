@@ -1,3 +1,15 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.12"
+# dependencies = [
+#     "numpy",
+#     "rich",
+#     "scipy>=1.16.3",
+#     "tushare>=1.4.24",
+#     "typer",
+# ]
+# ///
+
 import json
 from dataclasses import dataclass
 from pathlib import Path
@@ -122,6 +134,9 @@ def main(
             )
             raise typer.Exit(1)
         current_values_array = np.array(current_values, dtype=float)
+        if np.any(current_values_array < 0):
+            console.print("[red]--current-values 中存在负数，市值不能为负。[/red]")
+            raise typer.Exit(1)
     else:
         current_values_array = prompt_current_values(asset_names)
 
@@ -202,8 +217,21 @@ def prompt_current_values(asset_names: list[str]) -> np.ndarray:
     return np.array(values, dtype=float)
 
 
+def compute_allocation_bounds(
+    current_values: np.ndarray,
+    mode: str,
+) -> tuple[np.ndarray, np.ndarray | None]:
+    non_short_lower = -np.floor(current_values).astype(int)
+    if mode == "buy":
+        return np.zeros(len(current_values), dtype=int), None
+    if mode == "sell":
+        return non_short_lower, np.zeros(len(current_values), dtype=int)
+    if mode == "all":
+        return non_short_lower, None
+    raise ValueError(f"无效的交易模式: {mode}")
+
+
 def compute_optimal_allocation(params: AllocationParams, fund_codes: list[str]) -> AllocationResult:
-    """运行连续优化和整数调整，进行投资组合再平衡"""
     asset_names = params.asset_names
     current_values = params.current_values
     target_weights = params.target_weights
@@ -214,39 +242,52 @@ def compute_optimal_allocation(params: AllocationParams, fund_codes: list[str]) 
     n_assets = len(asset_names)
     if not (len(current_values) == len(target_weights) == n_assets):
         raise ValueError("asset_names、current_values 和 target_weights 的长度必须相同")
+    if n_assets == 0:
+        raise ValueError("资产列表不能为空")
+    if np.any(current_values < 0):
+        raise ValueError("当前市值不能为负")
+    if target_total_value <= 0:
+        raise ValueError(f"目标总市值必须大于 0，实际为 {target_total_value:.2f}")
 
-    # 连续优化目标函数
+    lower_bounds, upper_bounds = compute_allocation_bounds(current_values, mode)
+    min_feasible_capital = int(lower_bounds.sum())
+    if additional_capital < min_feasible_capital:
+        raise ValueError(
+            f"追加资金 ({additional_capital}) 低于当前模式与非负持仓允许的下限 ({min_feasible_capital})"
+        )
+    if upper_bounds is not None and additional_capital > int(upper_bounds.sum()):
+        raise ValueError(
+            f"追加资金 ({additional_capital}) 高于当前模式允许的上限 ({int(upper_bounds.sum())})"
+        )
+
     def objective(allocations: np.ndarray) -> float:
         new_values = current_values + allocations
         new_weights = new_values / target_total_value
         weight_diff = new_weights - target_weights
         return float(np.sum(weight_diff**2))
 
-    # 约束条件辅助函数
-    def constraint_buy(allocations: np.ndarray) -> float:
-        """只买不卖模式约束：所有分配额必须非负"""
-        return float(np.min(allocations))
-
-    def constraint_sell(allocations: np.ndarray) -> float:
-        """只卖不买模式约束：所有分配额必须非正"""
-        return float(-np.max(allocations))
-
-    # 约束条件
     def constraint_sum(allocations: np.ndarray) -> float:
         return float(np.sum(allocations) - additional_capital)
 
     constraints = [{"type": "eq", "fun": constraint_sum}]
-    if mode == "buy":
-        constraints.append({"type": "ineq", "fun": constraint_buy})
-    elif mode == "sell":
-        constraints.append({"type": "ineq", "fun": constraint_sell})
+    bounds = [
+        (
+            float(lower_bounds[i]),
+            None if upper_bounds is None else float(upper_bounds[i]),
+        )
+        for i in range(n_assets)
+    ]
 
-    initial_guess = np.ones(n_assets) * (additional_capital / n_assets if n_assets else 0.0)
+    initial_guess = np.ones(n_assets) * (additional_capital / n_assets)
+    initial_guess = np.maximum(initial_guess, lower_bounds.astype(float))
+    if upper_bounds is not None:
+        initial_guess = np.minimum(initial_guess, upper_bounds.astype(float))
 
     result = minimize(
         fun=objective,
         x0=initial_guess,
         method="SLSQP",
+        bounds=bounds,
         constraints=constraints,
         tol=1e-9,
         options={"maxiter": 1000},
@@ -376,6 +417,45 @@ def print_allocation_result(result: AllocationResult) -> None:
     console.print(f"比例偏差平方和: [yellow]{float(result.weight_diff_sq.sum()):.6f}[/yellow]")
 
 
+def project_int_to_bounds(
+    allocations: np.ndarray,
+    total_int: int,
+    lower_bounds: np.ndarray,
+    upper_bounds: np.ndarray | None,
+) -> np.ndarray:
+    projected = np.maximum(allocations, lower_bounds).astype(int)
+    if upper_bounds is not None:
+        projected = np.minimum(projected, upper_bounds)
+
+    diff = int(total_int - projected.sum())
+    n = len(projected)
+    while diff > 0:
+        progressed = False
+        for i in range(n):
+            if diff == 0:
+                break
+            if upper_bounds is None or projected[i] < upper_bounds[i]:
+                projected[i] += 1
+                diff -= 1
+                progressed = True
+        if not progressed:
+            raise ValueError("无法在上限约束内分配全部资金")
+
+    while diff < 0:
+        progressed = False
+        for i in range(n):
+            if diff == 0:
+                break
+            if projected[i] > lower_bounds[i]:
+                projected[i] -= 1
+                diff += 1
+                progressed = True
+        if not progressed:
+            raise ValueError("无法在下限约束内扣减全部资金")
+
+    return projected
+
+
 def optimize_integer_allocation(
     continuous_allocations: np.ndarray,
     total_int: int,
@@ -384,15 +464,15 @@ def optimize_integer_allocation(
     target_total_value: float,
     mode: str = "all",
 ) -> np.ndarray:
-    """在连续最优解附近搜索良好的整数分配方案"""
-
     def objective_int(integer_allocations: np.ndarray) -> float:
         new_values = current_values + integer_allocations
         new_weights = new_values / target_total_value
         weight_diff = new_weights - target_weights
         return float(np.sum(weight_diff**2))
 
+    lower_bounds, upper_bounds = compute_allocation_bounds(current_values, mode)
     allocations_int = round_to_int_with_fixed_sum(continuous_allocations, total_int)
+    allocations_int = project_int_to_bounds(allocations_int, total_int, lower_bounds, upper_bounds)
     best_value = objective_int(allocations_int)
 
     n = len(allocations_int)
@@ -400,19 +480,16 @@ def optimize_integer_allocation(
     while improved:
         improved = False
         for i in range(n):
-            if allocations_int[i] == 0:
-                continue
             for j in range(n):
                 if i == j:
+                    continue
+                if allocations_int[i] - 1 < lower_bounds[i]:
+                    break
+                if upper_bounds is not None and allocations_int[j] + 1 > upper_bounds[j]:
                     continue
                 candidate = allocations_int.copy()
                 candidate[i] -= 1
                 candidate[j] += 1
-                # 检查交易模式约束
-                if mode == "buy" and candidate[i] < 0:
-                    continue
-                if mode == "sell" and candidate[j] > 0:
-                    continue
                 value = objective_int(candidate)
                 if value < best_value - 1e-12:
                     allocations_int = candidate
@@ -450,23 +527,31 @@ def get_fund_latest_nav(fund_codes: list[str]) -> dict[str, float]:
 
 
 def round_to_int_with_fixed_sum(values: np.ndarray, total_int: int) -> np.ndarray:
-    """将浮点数向量四舍五入为整数，同时保持整数总和不变"""
+    n = len(values)
+    if n == 0:
+        if total_int != 0:
+            raise ValueError("空向量无法分配非零总额")
+        return np.array([], dtype=int)
+
     floor = np.floor(values).astype(int)
-    remainder = int(total_int - floor.sum())
-    if remainder <= 0:
+    diff = int(total_int - floor.sum())
+    if diff == 0:
         return floor
 
-    frac = values - floor
-    idx = np.argsort(-frac)
-    floor[idx[:remainder]] += 1
-    return floor
+    quotient, remainder = divmod(diff, n)
+    result = floor + quotient
+    if remainder > 0:
+        frac = values - floor
+        idx = np.argsort(-frac)
+        result[idx[:remainder]] += 1
+    return result
 
 
 def format_currency_2(value: float) -> str:
     return f"{value:,.2f}"
 
 
-def format_currency_int(value: float | int) -> str:
+def format_currency_int(value: float) -> str:
     return f"{int(value):,d}"
 
 
