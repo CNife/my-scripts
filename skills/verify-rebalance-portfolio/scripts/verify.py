@@ -5,7 +5,6 @@
 #     "numpy",
 #     "rich",
 #     "scipy>=1.16.3",
-#     "tushare>=1.4.24",
 #     "typer",
 #     "z3-solver==4.15.4.0",
 # ]
